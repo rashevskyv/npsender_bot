@@ -306,7 +306,7 @@ def get_profile_delete_keyboard(
 class WaybillActionCallback(CallbackData, prefix="wb"):
     """Callback data schema for waybill actions."""
 
-    action: str  # "confirm", "force_confirm", "cancel", "toggle_payer", "toggle_cargo", "cycle_value", "cycle_cod", "back_to_card", "switch_profile", "cycle_sender"
+    action: str  # "confirm", "force_confirm", "cancel", "toggle_payer", "toggle_cargo", "cycle_value", "cycle_cod", "back_to_card", "switch_profile", "cycle_sender", "sender_branch", "sender_courier", "sender_other"
     session_id: str  # unique ID or state reference
 
 
@@ -887,6 +887,22 @@ def get_barcode_keyboard(doc_number: str) -> InlineKeyboardMarkup:
         ]
     ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_sender_point_keyboard(session_id: str, branch_label: Optional[str] = None) -> InlineKeyboardMarkup:
+    """Ask where the parcel leaves from when the stored sender address is a street, not a branch."""
+    options = [
+        (f"🏤 З відділення: {branch_label}", "sender_branch") if branch_label else None,
+        ("🚚 Кур'єр забере з адреси", "sender_courier"),
+        ("✏️ Вказати інше відділення", "sender_other"),
+        ("❌ Скасувати", "cancel"),
+    ]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=text, callback_data=WaybillActionCallback(action=act, session_id=session_id).pack())]
+            for text, act in filter(None, options)
+        ]
+    )
 
 
 def get_missing_sender_address_keyboard(session_id: str) -> InlineKeyboardMarkup:

@@ -297,6 +297,7 @@ class NovaPoshtaClient:
     _waybills_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
     _incoming_waybills_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
     _city_settlement_cache: Dict[str, str] = {}
+    _warehouse_ref_cache: Dict[str, bool] = {}
 
 
     def __init__(self, settings: Settings):
@@ -858,6 +859,19 @@ class NovaPoshtaClient:
             CityRef=selected.get("CityRef", city_ref),
             CityDescription=selected.get("CityDescription"),
         )
+
+    async def is_warehouse_ref(self, ref: str) -> bool:
+        """True when ref is a branch or postomat, False when it is a street (courier) address."""
+        cached = NovaPoshtaClient._warehouse_ref_cache.get(ref)
+        if cached is None:
+            res = await self._post(
+                model_name="Address",
+                called_method="getWarehouses",
+                method_properties={"Ref": ref},
+            )
+            cached = bool(res.get("data"))
+            NovaPoshtaClient._warehouse_ref_cache[ref] = cached
+        return cached
 
     async def search_street(
         self,
