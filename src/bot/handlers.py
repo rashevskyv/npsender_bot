@@ -1342,21 +1342,28 @@ def register_handlers(
             # Button label: short name first, phone last, so both fit on a phone screen
             active_name = f"{format_profile_display_name(active_p, profiles)} · {sender_phone}"
             if sender_switched:
-                city_name_s = active_p.sender_city_name or active_p.api_sender_city_name
-                wh_name_s = active_p.sender_warehouse_name or active_p.api_sender_warehouse_name
-                departure = ", ".join(x for x in (city_name_s, wh_name_s) if x)
                 switch_notice = (
                     f"🔁 *Перемкнуто на відправника:* {active_p.name}\n"
                     f"📞 *Телефон відправника:* `{sender_phone}`\n"
-                    + (f"🏤 *Відправка з:* {departure}\n" if departure else "")
                     + ("ℹ️ Стару ТТН буде видалено, нову створено від цього відправника.\n" if editing_ref else "")
                     + "\n"
                 )
-        departure_warn = (
-            "⚠️ *Пункт відправки:* Не вказано місто або відділення! (/set_city та /set_warehouse)\n"
-            if (not eff_settings.sender_city_ref or not eff_settings.sender_address_ref)
-            else ""
-        )
+        if not eff_settings.sender_city_ref or not eff_settings.sender_address_ref:
+            departure_warn = "⚠️ *Пункт відправки:* Не вказано місто або відділення! (/set_city та /set_warehouse)\n"
+        else:
+            # Always show where the parcel leaves from; flag a street address (NP books a courier pickup for it).
+            departure = ", ".join(
+                x for x in (
+                    active_p and (active_p.sender_city_name or active_p.api_sender_city_name),
+                    active_p and (active_p.sender_warehouse_name or active_p.api_sender_warehouse_name),
+                ) if x
+            )
+            departure_warn = f"🏤 *Відправка з:* {departure}\n" if departure else ""
+            try:
+                if not await user_np_client.is_warehouse_ref(eff_settings.sender_address_ref):
+                    departure_warn += "⚠️ Це адреса, а не відділення. Перед створенням бот запитає, звідки відправляти.\n"
+            except Exception as chk_err:
+                logger.warning(f"Sender address check failed on the preview card: {chk_err}")
 
         rec_name = parsed_info.full_name if parsed_info else "Не вказано"
         rec_phone = parsed_info.phone if parsed_info else "Не вказано"

@@ -80,6 +80,14 @@ async def test_door_sender_address_asks_before_creating(manager):
 
 
 @pytest.mark.asyncio
+async def test_preview_card_shows_departure_point_and_flags_street_address(manager):
+    callback, _ = await _press("back_to_card")
+    card = callback.message.edit_text.call_args[0][0]
+    assert "Відправка з:* Івано-Франківськ, 100-річчя Червоного Хреста вул. 30" in card
+    assert "Це адреса, а не відділення" in card
+
+
+@pytest.mark.asyncio
 async def test_courier_choice_creates_doors_waybill(manager):
     _, create = await _press("sender_courier")
     assert create.call_args[1]["service_type"] == "DoorsWarehouse"
