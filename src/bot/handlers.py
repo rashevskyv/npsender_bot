@@ -62,7 +62,6 @@ from src.bot.keyboards import (
     get_card_reminder_keyboard,
     get_settings_keyboard,
     get_missing_sender_address_keyboard,
-    get_sender_point_keyboard,
     get_retry_waybill_keyboard,
 )
 
@@ -89,6 +88,14 @@ USER_ADD_PROFILE_WAITING: set = set()
 USER_BARCODE_WAITING: set = set()
 USER_CARD_WAITING: set = set()
 USER_RENAME_PROFILE_WAITING: Dict[int, str] = {}
+USER_COURIER_ADDR_WAITING: Dict[int, str] = {}  # user_id -> session_id waiting for the courier pickup address
+
+# "вул. Шевченка 10, кв. 5" / "100-річчя Червоного Хреста 21В" -> street, building, flat
+COURIER_ADDR_RE = re.compile(
+    r"^(?P<street>.+?)[,\s]+(?:буд(?:инок)?\.?\s*)?(?P<bld>\d{1,4}(?:[/-]?[^\W\d]|[/-]\d{1,3})?)"
+    r"(?:[,\s]+(?:кв(?:артира)?|оф(?:іс)?)?\.?\s*(?P<flat>\d+\w*))?\s*$",
+    re.IGNORECASE,
+)
 
 
 def get_user_processing_lock(user_id: int) -> asyncio.Lock:
@@ -139,6 +146,7 @@ def clear_user_active_session(user_id: int):
     USER_BARCODE_WAITING.discard(user_id)
     USER_CARD_WAITING.discard(user_id)
     USER_RENAME_PROFILE_WAITING.pop(user_id, None)
+    USER_COURIER_ADDR_WAITING.pop(user_id, None)
 
 
 def _parse_draft_date(date_str: str) -> Optional[datetime.datetime]:
@@ -1296,6 +1304,37 @@ def register_handlers(
                 logger.warning(f"Delete of waybill {ref} with profile {pid or 'active'} failed: {e}")
         return False
 
+    async def _sender_branch_settings(user_id: int) -> Tuple[Settings, bool, str]:
+        """Effective settings whose sender address is a branch: (settings, is_branch, note).
+
+        A street address (pulled from the NP cabinet) makes Nova Poshta book a courier pickup.
+        It is replaced with the branch of any other account of this user and saved to the active account.
+        Raises when Nova Poshta cannot be asked: the caller must not create a waybill then.
+        """
+        eff = storage_manager.get_effective_settings(user_id, settings)
+        if not eff.sender_address_ref:
+            return eff, False, ""
+        client = NovaPoshtaClient(eff)
+        if await client.is_warehouse_ref(eff.sender_address_ref):
+            return eff, True, ""
+        for p in storage_manager.get_sender_profiles(user_id):
+            if (
+                p.sender_city_ref
+                and p.sender_address_ref
+                and p.sender_address_ref != eff.sender_address_ref
+                and await client.is_warehouse_ref(p.sender_address_ref)
+            ):
+                storage_manager.update_user_settings(
+                    user_id,
+                    sender_city_ref=p.sender_city_ref,
+                    sender_city_name=p.sender_city_name,
+                    sender_address_ref=p.sender_address_ref,
+                    sender_warehouse_name=p.sender_warehouse_name,
+                )
+                note = f"ℹ️ Відділення не було вказано, тому взято з акаунта «{p.name}».\n"
+                return storage_manager.get_effective_settings(user_id, settings), True, note
+        return eff, False, ""
+
     async def _build_waybill_preview_message(
         session_id: str,
         user_id: int,
@@ -1303,7 +1342,13 @@ def register_handlers(
     ) -> Tuple[str, InlineKeyboardMarkup]:
         """Centralized renderer for the waybill draft verification card and action keyboard."""
         session = PENDING_SESSIONS.get(session_id, {})
-        eff_settings = storage_manager.get_effective_settings(user_id, settings)
+        try:
+            eff_settings, sender_is_branch, branch_note = await _sender_branch_settings(user_id)
+        except Exception as chk_err:
+            # The card still renders; the create step repeats the check and blocks on failure.
+            logger.warning(f"Sender address check failed on the preview card: {chk_err}")
+            eff_settings = storage_manager.get_effective_settings(user_id, settings)
+            sender_is_branch, branch_note = bool(eff_settings.sender_address_ref), ""
         user_np_client = NovaPoshtaClient(eff_settings)
 
         parsed_info = session.get("parsed_info")
@@ -1348,22 +1393,20 @@ def register_handlers(
                     + ("ℹ️ Стару ТТН буде видалено, нову створено від цього відправника.\n" if editing_ref else "")
                     + "\n"
                 )
-        if not eff_settings.sender_city_ref or not eff_settings.sender_address_ref:
+        # Always show where the parcel leaves from. A courier pickup appears only after the courier button.
+        courier = session.get("sender_courier")
+        if courier:
+            departure_warn = f"🚚 *Кур'єр забере з:* {courier['label']}\n"
+        elif not eff_settings.sender_city_ref or not sender_is_branch:
             departure_warn = "⚠️ *Пункт відправки:* Не вказано місто або відділення! (/set_city та /set_warehouse)\n"
         else:
-            # Always show where the parcel leaves from; flag a street address (NP books a courier pickup for it).
             departure = ", ".join(
                 x for x in (
                     active_p and (active_p.sender_city_name or active_p.api_sender_city_name),
                     active_p and (active_p.sender_warehouse_name or active_p.api_sender_warehouse_name),
                 ) if x
             )
-            departure_warn = f"🏤 *Відправка з:* {departure}\n" if departure else ""
-            try:
-                if not await user_np_client.is_warehouse_ref(eff_settings.sender_address_ref):
-                    departure_warn += "⚠️ Це адреса, а не відділення. Перед створенням бот запитає, звідки відправляти.\n"
-            except Exception as chk_err:
-                logger.warning(f"Sender address check failed on the preview card: {chk_err}")
+            departure_warn = (f"🏤 *Відправка з:* {departure}\n" if departure else "") + branch_note
 
         rec_name = parsed_info.full_name if parsed_info else "Не вказано"
         rec_phone = parsed_info.phone if parsed_info else "Не вказано"
@@ -1399,8 +1442,71 @@ def register_handlers(
             suggested_profile=suggested_prof,
             active_profile_name=active_name,
             has_multiple_profiles=has_multiple_profiles,
+            sender_courier=bool(courier),
         )
         return card_text, reply_markup
+
+    async def _handle_courier_address(message: Message, user_id: int, session_id: str, text: str):
+        """Take the courier pickup address the user typed after the courier button; show the card again."""
+        session = PENDING_SESSIONS[session_id]
+        if text.lower() in ("скасувати", "відміна", "/cancel"):
+            USER_COURIER_ADDR_WAITING.pop(user_id, None)
+            await message.answer("🏤 Кур'єра скасовано. Посилка відправляється з відділення.")
+            return
+
+        retry_hint = "Надішліть адресу ще раз (наприклад, `вул. Шевченка 10, кв. 5`) або `скасувати`."
+        m = COURIER_ADDR_RE.match(text)
+        if not m:
+            await message.answer(f"⚠️ Не розпізнав адресу: потрібні вулиця і номер будинку.\n{retry_hint}", parse_mode="Markdown")
+            return
+
+        eff_settings = storage_manager.get_effective_settings(user_id, settings)
+        sender_p = storage_manager.get_active_profile(user_id)
+        city_name = (sender_p and (sender_p.sender_city_name or sender_p.api_sender_city_name)) or ""
+        try:
+            streets = await NovaPoshtaClient(eff_settings).search_street(
+                city_ref=eff_settings.sender_city_ref,
+                street_name=m["street"],
+                city_name=city_name or None,
+            )
+        except Exception as e:
+            logger.error(f"Courier pickup street search failed: {e}")
+            streets = []
+        if not streets:
+            await message.answer(
+                f"❌ Вулицю `{m['street']}` у місті відправника {city_name} не знайдено.\n{retry_hint}",
+                parse_mode="Markdown",
+            )
+            return
+
+        # ponytail: takes the best-ranked street; the card shows what Nova Poshta resolved,
+        # the user presses the courier button again if it is wrong. Add a street picker if that happens often.
+        street = streets[0]
+        flat = m["flat"] or ""
+        label = ", ".join(
+            x for x in (city_name, f"{street.streets_type} {street.description}", f"буд. {m['bld']}", f"кв. {flat}" if flat else "") if x
+        )
+        session["sender_courier"] = {
+            "city_ref": eff_settings.sender_city_ref,   # the street was found in this city: ship from it
+            "street_ref": street.ref,
+            "building": m["bld"],
+            "flat": flat,
+            "label": label,
+        }
+        session["updated_at"] = datetime.datetime.now().timestamp()
+        USER_COURIER_ADDR_WAITING.pop(user_id, None)
+
+        card_text, markup = await _build_waybill_preview_message(session_id, user_id)
+        if session.get("chat_id") and session.get("message_id"):
+            try:   # the old card must not keep live buttons
+                await message.bot.edit_message_reply_markup(
+                    chat_id=session["chat_id"], message_id=session["message_id"], reply_markup=None
+                )
+            except Exception:
+                pass
+        sent_msg = await message.answer(card_text, parse_mode="Markdown", reply_markup=markup)
+        session["chat_id"] = sent_msg.chat.id
+        session["message_id"] = sent_msg.message_id
 
     async def _save_user_card_and_resume_session(
         message: Message,
@@ -4468,6 +4574,14 @@ def register_handlers(
         if is_waiting_card:
             USER_CARD_WAITING.discard(user_id)
 
+        # The user pressed the courier button: this text is the pickup address, not recipient data
+        courier_session_id = USER_COURIER_ADDR_WAITING.get(user_id)
+        if courier_session_id:
+            if courier_session_id in PENDING_SESSIONS:
+                await _handle_courier_address(message, user_id, courier_session_id, text)
+                return
+            USER_COURIER_ADDR_WAITING.pop(user_id, None)   # the draft is gone: treat the text as usual
+
         # Check if user is waiting to rename a sender profile with a custom alias
         if user_id in USER_RENAME_PROFILE_WAITING:
             target_profile_id = USER_RENAME_PROFILE_WAITING.pop(user_id)
@@ -4753,6 +4867,7 @@ def register_handlers(
                 target_pid = _next_sender_id(profiles, curr_idx, session.get("cod_amount", 0.0))
 
             if target_pid:
+                session.pop("sender_courier", None)   # the pickup address belongs to the previous sender
                 switched = storage_manager.set_active_profile(user_id, target_pid)
                 switched_name = switched.name if switched else "іншого"
                 ans_text = f"✅ Відправника перемкнуто на «{switched_name}»! Баланс оновлено."
@@ -4771,6 +4886,8 @@ def register_handlers(
                 curr_idx = next((i for i, p in enumerate(profiles) if p.id == active_p.id), 0)
                 next_id = _next_sender_id(profiles, curr_idx, session.get("cod_amount", 0.0))
                 next_p = storage_manager.set_active_profile(user_id, next_id) if next_id else None
+                if next_p:
+                    session.pop("sender_courier", None)   # the pickup address belongs to the previous sender
                 ans_text = f"👤 Обрано відправника: «{next_p.name}»" if next_p else "⚠️ Немає інших акаунтів із наложкою"
             else:
                 ans_text = "⚠️ Лише один користувач"
@@ -4786,88 +4903,50 @@ def register_handlers(
             await callback.answer()
             return
 
-        async def _sender_branch_donor():
-            """Another profile of this user whose departure point is a real branch (the default branch)."""
-            for p in storage_manager.get_sender_profiles(user_id):
-                if p.sender_city_ref and p.sender_address_ref and p.sender_address_ref != eff_settings.sender_address_ref:
-                    try:
-                        if await user_np_client.is_warehouse_ref(p.sender_address_ref):
-                            return p
-                    except Exception:
-                        continue
-            return None
-
-        if action == "sender_other":
-            await callback.message.edit_text(
-                "🏤 *Вкажіть відділення відправки*\n\n"
-                "`/set_warehouse Номер` — відділення у поточному місті відправника\n"
-                "`/set_city НазваМіста` — якщо місто інше, потім `/set_warehouse Номер`\n\n"
-                "💡 *Чернетка збережена!* Після вказання відділення картка накладної з'явиться знову.",
+        if action == "courier":
+            if not eff_settings.sender_city_ref or not eff_settings.sender_counterparty_ref:
+                await callback.answer("⚠️ Спершу вкажіть місто відправника: /set_city НазваМіста", show_alert=True)
+                return
+            sender_p = storage_manager.get_active_profile(user_id)
+            sender_city = (sender_p and (sender_p.sender_city_name or sender_p.api_sender_city_name)) or ""
+            USER_COURIER_ADDR_WAITING[user_id] = session_id
+            # Remember this card: its buttons are removed when the card with the courier address is sent.
+            session["chat_id"] = callback.message.chat.id
+            session["message_id"] = callback.message.message_id
+            await callback.message.answer(
+                "🚚 *Кур'єрська доставка*\n\n"
+                "Надішліть адресу, з якої кур'єр забере посилку: вулиця, будинок, квартира.\n"
+                + (f"🏙 Місто відправника: *{sender_city}*\n" if sender_city else "")
+                + "Приклад: `вул. Шевченка 10, кв. 5`\n\n"
+                "Щоб відмовитися від кур'єра, надішліть `скасувати`.",
                 parse_mode="Markdown",
-                reply_markup=get_missing_sender_address_keyboard(session_id),
             )
             await callback.answer()
             return
 
-        if action == "sender_courier":
-            # One waybill only, and only for this exact address: a courier pickup is never silent.
-            session["sender_courier_ref"] = eff_settings.sender_address_ref
-            action = "confirm"
-
-        if action == "sender_branch":
-            donor = await _sender_branch_donor()
-            if not donor:
-                await callback.answer("⚠️ Відділення не знайдено. Вкажіть його: /set_warehouse Номер", show_alert=True)
-                return
-            storage_manager.update_user_settings(
-                user_id,
-                sender_city_ref=donor.sender_city_ref,
-                sender_city_name=donor.sender_city_name,
-                sender_address_ref=donor.sender_address_ref,
-                sender_warehouse_name=donor.sender_warehouse_name,
-            )
-            eff_settings = storage_manager.get_effective_settings(user_id, settings)
-            user_np_client = NovaPoshtaClient(eff_settings)
-            action = "confirm"
+        if action == "courier_off":
+            session.pop("sender_courier", None)
+            USER_COURIER_ADDR_WAITING.pop(user_id, None)
+            card_text, markup = await _build_waybill_preview_message(session_id, user_id)
+            await callback.message.edit_text(card_text, parse_mode="Markdown", reply_markup=markup)
+            await callback.answer("Відправка з відділення")
+            return
 
         if action in ("confirm", "force_confirm"):
             editing_ref = session.get("editing_draft_ref")
             cod_amount = session.get("cod_amount", 0.0)
-            sender_courier = False
+            courier = session.get("sender_courier")
+            sender_is_branch = False
 
-            # The sender address pulled from the NP cabinet may be a street, not a branch.
-            # NP then books a courier pickup, so ask the user first.
-            if eff_settings.sender_address_ref:
+            # Without the courier button the parcel always leaves from a branch, never from a street address.
+            if not courier:
                 try:
-                    sender_is_branch = await user_np_client.is_warehouse_ref(eff_settings.sender_address_ref)
+                    eff_settings, sender_is_branch, _ = await _sender_branch_settings(user_id)
                 except Exception as chk_err:
-                    logger.warning(f"Sender address check failed: {chk_err}")
-                    await callback.answer("⚠️ Не вдалося перевірити адресу відправника. Спробуйте ще раз.", show_alert=True)
+                    logger.warning(f"Sender branch check failed: {chk_err}")
+                    await callback.answer("⚠️ Не вдалося перевірити відділення відправника. Спробуйте ще раз.", show_alert=True)
                     return
-                sender_courier = not sender_is_branch
-                if sender_courier and session.get("sender_courier_ref") != eff_settings.sender_address_ref:
-                    active_p = storage_manager.get_active_profile(user_id)
-                    addr_text = ", ".join(
-                        x for x in (
-                            active_p and (active_p.sender_city_name or active_p.api_sender_city_name),
-                            active_p and (active_p.sender_warehouse_name or active_p.api_sender_warehouse_name),
-                        ) if x
-                    ) or "адреса з кабінету Нової Пошти"
-                    donor = await _sender_branch_donor()
-                    await callback.message.edit_text(
-                        "⚠️ *Пункт відправки не вказано точно*\n\n"
-                        "Для цього відправника збережено адресу, а не відділення:\n"
-                        f"📍 `{addr_text}`\n\n"
-                        "З такою адресою Нова Пошта оформлює *кур'єрський забір*.\n"
-                        "Звідки відправляти посилку?",
-                        parse_mode="Markdown",
-                        reply_markup=get_sender_point_keyboard(
-                            session_id,
-                            branch_label=donor.sender_warehouse_name.split(":")[0] if donor and donor.sender_warehouse_name else None,
-                        ),
-                    )
-                    await callback.answer("⚠️ Уточніть пункт відправки", show_alert=True)
-                    return
+                user_np_client = NovaPoshtaClient(eff_settings)
 
             # COD is switched off for this account in its client card: do not create it here.
             if cod_amount and cod_amount > 0 and not editing_ref:
@@ -4909,7 +4988,7 @@ def register_handlers(
                     return
 
             # Pre-flight check: ensure departure city and warehouse are configured before calling NP API
-            if not eff_settings.sender_city_ref or not eff_settings.sender_address_ref:
+            if not eff_settings.sender_city_ref or not (courier or sender_is_branch):
                 await callback.answer("⚠️ Не вказано місто або відділення відправки!", show_alert=True)
                 missing_info_msg = (
                     "⚠️ *Неможливо створити ТТН: не вказано пункт відправки!*\n\n"
@@ -4947,6 +5026,20 @@ def register_handlers(
             cod_payment_type = session.get("cod_payment_type", "cash")
 
             try:
+                if courier:
+                    # Courier pickup: register the typed address for the sender and ship from it.
+                    sender_addr = await user_np_client.create_counterparty_address(
+                        counterparty_ref=eff_settings.sender_counterparty_ref,
+                        street_ref=courier["street_ref"],
+                        building_number=courier["building"],
+                        flat=courier["flat"],
+                    )
+                    user_np_client = NovaPoshtaClient(
+                        eff_settings.model_copy(
+                            update={"sender_address_ref": sender_addr.ref, "sender_city_ref": courier["city_ref"]}
+                        )
+                    )
+
                 # Create recipient counterparty
                 recipient_res = await user_np_client.create_recipient_counterparty(
                     first_name=parsed_info.first_name or "",
@@ -4983,7 +5076,7 @@ def register_handlers(
                 else:
                     target_address_ref = warehouse.ref
                     dest_desc = warehouse.description
-                service_type = ("Doors" if sender_courier else "Warehouse") + ("Doors" if is_address_deliv else "Warehouse")
+                service_type = ("Doors" if courier else "Warehouse") + ("Doors" if is_address_deliv else "Warehouse")
 
                 # Create or Update Waybill
                 wb_kwargs = dict(

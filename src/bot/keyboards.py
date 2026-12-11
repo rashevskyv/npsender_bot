@@ -306,7 +306,7 @@ def get_profile_delete_keyboard(
 class WaybillActionCallback(CallbackData, prefix="wb"):
     """Callback data schema for waybill actions."""
 
-    action: str  # "confirm", "force_confirm", "cancel", "toggle_payer", "toggle_cargo", "cycle_value", "cycle_cod", "back_to_card", "switch_profile", "cycle_sender", "sender_branch", "sender_courier", "sender_other"
+    action: str  # "confirm", "force_confirm", "cancel", "toggle_payer", "toggle_cargo", "cycle_value", "cycle_cod", "back_to_card", "switch_profile", "cycle_sender", "courier", "courier_off"
     session_id: str  # unique ID or state reference
 
 
@@ -321,6 +321,7 @@ def get_confirmation_keyboard(
     suggested_profile: Optional[Dict[str, Any]] = None,
     active_profile_name: Optional[str] = None,
     has_multiple_profiles: bool = False,
+    sender_courier: bool = False,
 ) -> InlineKeyboardMarkup:
     """Build interactive confirmation keyboard with toggle buttons in Ukrainian."""
     payer_label = "👤 Платник: Отримувач" if payer_type == "Recipient" else "👤 Платник: Відправник"
@@ -389,6 +390,17 @@ def get_confirmation_keyboard(
                 ).pack(),
             )
         ])
+
+    # The only way to a courier pickup: this button, then the user types the pickup address.
+    keyboard_rows.append([
+        InlineKeyboardButton(
+            text="🏤 Відправити з відділення" if sender_courier else "🚚 Кур'єрська доставка",
+            callback_data=WaybillActionCallback(
+                action="courier_off" if sender_courier else "courier",
+                session_id=session_id,
+            ).pack(),
+        )
+    ])
 
     keyboard_rows.append(
         [
@@ -887,22 +899,6 @@ def get_barcode_keyboard(doc_number: str) -> InlineKeyboardMarkup:
         ]
     ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-
-def get_sender_point_keyboard(session_id: str, branch_label: Optional[str] = None) -> InlineKeyboardMarkup:
-    """Ask where the parcel leaves from when the stored sender address is a street, not a branch."""
-    options = [
-        (f"🏤 З відділення: {branch_label}", "sender_branch") if branch_label else None,
-        ("🚚 Кур'єр забере з адреси", "sender_courier"),
-        ("✏️ Вказати інше відділення", "sender_other"),
-        ("❌ Скасувати", "cancel"),
-    ]
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=text, callback_data=WaybillActionCallback(action=act, session_id=session_id).pack())]
-            for text, act in filter(None, options)
-        ]
-    )
 
 
 def get_missing_sender_address_keyboard(session_id: str) -> InlineKeyboardMarkup:
